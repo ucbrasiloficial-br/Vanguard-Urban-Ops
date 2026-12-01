@@ -1,0 +1,184 @@
+name: Vanguard Urban Ops - Extrair ZIP e Gerar APK Assinado
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: 'ZIP na raiz (auto = localizar automaticamente o ZIP com project.godot)'
+        required: false
+        default: 'auto'
+        type: string
+  push:
+    branches: [ main ]
+    paths:
+      - '*.zip'
+      - '.github/workflows/android_vanguard.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build_android:
+    name: Extrair ZIP na raiz, validar Godot 4.3 e gerar APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      PROJECT_ZIP: ${{ github.event.inputs.zip_file || 'auto' }}
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Extrair ZIP direto na raiz
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vanguard-unpacked"
+
+          mapfile -d '' -t valid_zips < <(
+            while IFS= read -r -d '' f; do
+              if unzip -Z1 "$f" 2>/dev/null | grep -Eq '(^|/)project\.godot$'; then
+                printf '%s\0' "$f"
+              fi
+            done < <(find . -maxdepth 2 -type f -iname '*.zip' ! -path './.git/*' -print0)
+          )
+
+          if [[ "$PROJECT_ZIP" != "auto" ]]; then
+            [[ -f "$PROJECT_ZIP" ]] || { echo "ZIP indicado não encontrado: $PROJECT_ZIP"; exit 1; }
+            echo "Extraindo ZIP informado: $PROJECT_ZIP"
+            unzip -q -o "$PROJECT_ZIP" -d "$RUNNER_TEMP/vanguard-unpacked"
+          elif [[ ${#valid_zips[@]} -eq 1 ]]; then
+            echo "Extraindo ZIP encontrado na raiz: ${valid_zips[0]}"
+            unzip -q -o "${valid_zips[0]}" -d "$RUNNER_TEMP/vanguard-unpacked"
+          elif [[ -f "project.godot" && ${#valid_zips[@]} -eq 0 ]]; then
+            echo "Projeto Godot já está na raiz e nenhum ZIP novo foi enviado."
+          else
+            echo "Erro: esperado exatamente 1 arquivo .zip contendo project.godot na raiz; encontrados: ${#valid_zips[@]}."
+            printf 'ZIPs encontrados: %s\n' "${valid_zips[@]:-nenhum}"
+            exit 1
+          fi
+
+          if find "$RUNNER_TEMP/vanguard-unpacked" -type f -name "project.godot" -not -path '*/.godot/*' | grep -q .; then
+            proj_dir="$(dirname "$(find "$RUNNER_TEMP/vanguard-unpacked" -type f -name "project.godot" -not -path '*/.godot/*' | head -n 1)")"
+            echo "Copiando projeto de $proj_dir para a raiz..."
+            rsync -a --delete \
+              --exclude='.git/' \
+              --exclude='.godot/' \
+              --exclude='.github/' \
+              --exclude='*.zip' \
+              "$proj_dir/" ./
+          fi
+
+          test -f project.godot
+          test -f export_presets.cfg
+          test -f scenes/main.tscn
+          test -f scripts/main.gd
+          test -f scripts/player.gd
+          test -f scripts/enemy_operator.gd
+          echo "Arquivos extraídos e validados na raiz com sucesso."
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Instalar Godot 4.3 e templates Android
+        uses: chickensoft-games/setup-godot@v1
+        with:
+          version: 4.3.0
+          use-dotnet: false
+          include-templates: true
+
+      - name: Instalar SDK Android e aceitar licenças
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+      - name: Gerar keystore de assinatura Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          if [[ ! -f "$HOME/.android/debug.keystore" ]]; then
+            keytool -genkeypair -noprompt \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Vanguard Urban Ops,O=Vanguard,C=BR"
+          fi
+
+      - name: Configurar caminhos Android no Godot
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$HOME/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
+      - name: Importar texturas PBR e validar scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          godot --headless --editor --path . --import 2>&1 | tee godot-import.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Failed to load script' godot-import.log; then
+            echo "Erro de script detectado durante a importação."
+            exit 1
+          fi
+
+      - name: Exportar, alinhar e assinar APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          godot --headless --path . --export-debug "Android" build/VanguardUrbanOps-unsigned.apk 2>&1 | tee godot-export.log
+          test -s build/VanguardUrbanOps-unsigned.apk
+
+          TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          "$TOOLS/zipalign" -f -v 4 build/VanguardUrbanOps-unsigned.apk build/VanguardUrbanOps-aligned.apk
+          "$TOOLS/apksigner" sign \
+            --ks "$HOME/.android/debug.keystore" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out build/VanguardUrbanOps.apk build/VanguardUrbanOps-aligned.apk
+          "$TOOLS/apksigner" verify --verbose build/VanguardUrbanOps.apk
+          test "$(stat -c%s build/VanguardUrbanOps.apk)" -gt 1000000
+
+      - name: Publicar APK assinado
+        uses: actions/upload-artifact@v4
+        with:
+          name: VANGUARD-URBAN-OPS-APK
+          path: build/VanguardUrbanOps.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publicar logs de build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VANGUARD-BUILD-LOGS
+          path: |
+            godot-import.log
+            godot-export.log
+          if-no-files-found: warn
+          retention-days: 7
+          
